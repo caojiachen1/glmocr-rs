@@ -1,15 +1,14 @@
-GLM-OCR*
-target
-test*
-*.png
-*.md
-*.bat
-.*
-!.cargo
-!benchmark.bat
-!.git*
+# build output
+/target/
+/build.log
+/orc/
 
-# benchmark scratch and oracle artifacts
+# model weights
+GLM-OCR*/
+*.gguf
+*.onnx
+
+# benchmark scratch, oracle dumps and comparison output
 /oracle_data/
 /valcmp/
 /bench_crops/
@@ -22,5 +21,8 @@ test*
 /s2.txt
 /output.md
 
-/build.log
-/orc/
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
