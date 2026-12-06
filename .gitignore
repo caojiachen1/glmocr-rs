@@ -21,3 +21,5 @@ test*
 /s1.txt
 /s2.txt
 /output.md
+
+/build.log

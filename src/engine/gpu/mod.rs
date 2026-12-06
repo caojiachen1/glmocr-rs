@@ -1574,14 +1574,22 @@ impl Engine {
         let f_g1v = self.f("k_q8d1");
         let f_g1vf = self.f("k_q8df1");
         let rpf = 8 * rq;
+        // `Q8BLK` sets the thread count of the decode GEMV blocks. The narrow projections (o_proj and
+        // ffn_down, N=1536) launch 1536/rq warps, which at 8 warps per block is 1.3 blocks per SM on
+        // a 148-SM part: the second wave runs at 30% occupancy and the tail costs ~6% of the step.
+        // Splitting the same work into smaller blocks gives the scheduler more independent blocks to
+        // spread, at the cost of one extra weight-stream per block head (the activation re-read).
+        let blk = std::env::var("Q8BLK").ok().and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(64).clamp(32, 256);
+        let rpb = (blk / 32) as usize * rq;
         let qcfg = move |n: usize| LaunchConfig {
             grid_dim: ((((n / 32) + 7) / 8) as u32, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
         let gemv_r = move |n: usize| LaunchConfig {
-            grid_dim: (((n + rpf - 1) / rpf) as u32, 1, 1),
-            block_dim: (256, 1, 1),
+            grid_dim: (((n + rpb - 1) / rpb) as u32, 1, 1),
+            block_dim: (blk, 1, 1),
             shared_mem_bytes: 0,
         };
 
