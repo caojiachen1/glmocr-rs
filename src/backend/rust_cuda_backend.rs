@@ -18,6 +18,14 @@ use super::{log_info, log_stage_end, log_stage_start, InferResult, OcrBackend};
 
 const TAG: &str = "CUDA";
 
+/// Whether the machine can run this backend at all. Cheap enough to call from a model catalog
+/// listing: it only initialises the driver, it does not create a context or load the weights.
+pub fn cuda_available() -> bool {
+    cudarc::driver::CudaContext::device_count()
+        .map(|n| n > 0)
+        .unwrap_or(false)
+}
+
 /// Decoder context / KV capacity, matching the gguf backend's `n_ctx`.
 const N_CTX: usize = 8192;
 /// Vision patch budget: `max_pixels / patch^2` of the mtmd dynamic-size rule.
@@ -260,6 +268,13 @@ impl RustCudaBackend {
         self.engine.is_some()
     }
 
+    /// Load the weights and compile the kernels ahead of the first image. The first call costs a
+    /// few seconds (GGUF parse + NVRTC), which a host would rather pay while the user is picking a
+    /// model than on their first crop.
+    pub fn preload(&mut self, model_root: &Path) -> Result<()> {
+        self.ensure_loaded(model_root)
+    }
+
     fn str_array(g: &GgufFile, key: &str) -> Result<Vec<String>> {
         let MetaValue::Arr(items) = g
             .meta
@@ -477,6 +492,33 @@ impl OcrBackend for RustCudaBackend {
         _min_pixels: usize,
         _max_pixels: usize,
     ) -> Result<InferResult> {
+        self.infer_streaming(model_root, image_path, &mut |piece: &str| {
+            print!("{}", piece);
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        })
+    }
+
+    fn infer_batch(
+        &mut self,
+        model_root: &Path,
+        images: &[PathBuf],
+        _min_pixels: usize,
+        _max_pixels: usize,
+    ) -> Result<Vec<InferResult>> {
+        self.infer_batch_impl(model_root, images)
+    }
+}
+
+impl RustCudaBackend {
+    /// Single-image inference that hands complete UTF-8 increments to `on_piece` as they are
+    /// decoded. `infer` is this with a stdout sink, so hosts that need to mirror the text into a UI
+    /// do not have to capture the process's stdout.
+    pub fn infer_streaming(
+        &mut self,
+        model_root: &Path,
+        image_path: &Path,
+        on_piece: &mut dyn FnMut(&str),
+    ) -> Result<InferResult> {
         // The engine implements llama.cpp's mtmd dynamic-size rule (3136..3211264 pixels), which is
         // what produced the reference outputs, so the per-call pixel bounds are not threaded through
         // here — exactly like the gguf backend, which also ignores them.
@@ -504,13 +546,12 @@ impl OcrBackend for RustCudaBackend {
             // silently drops everything after it.
             let mut acc: Vec<u8> = Vec::new();
             let mut printed = 0usize;
-            let mut sink = move |toks: &[i32]| {
+            let mut sink = |toks: &[i32]| {
                 acc.extend_from_slice(&decode_bytes(vr, tr, br, toks));
                 let valid = utf8_ok_len(&acc);
                 if valid > printed {
                     if let Ok(s) = std::str::from_utf8(&acc[printed..valid]) {
-                        print!("{}", s);
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        on_piece(s);
                     }
                     printed = valid;
                 }
@@ -564,13 +605,11 @@ impl OcrBackend for RustCudaBackend {
 
     /// Recognize many images concurrently: all of them are encoded, then handed to the batched
     /// decoder, which keeps `B_MAX` sequences in flight and refills a slot as soon as its sequence
-    /// reaches EOS.
-    fn infer_batch(
+    /// reaches EOS. The trait's `infer_batch` forwards here.
+    fn infer_batch_impl(
         &mut self,
         model_root: &Path,
         images: &[PathBuf],
-        _min_pixels: usize,
-        _max_pixels: usize,
     ) -> Result<Vec<InferResult>> {
         if images.len() == 1 {
             return self.infer(model_root, &images[0], 0, 0).map(|r| vec![r]);
