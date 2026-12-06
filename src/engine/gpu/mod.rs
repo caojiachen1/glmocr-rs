@@ -1750,6 +1750,9 @@ impl Engine {
                 unsafe { s.launch_builder(f_rms_add).arg(down).arg(&L.post_ffw_norm).arg(h).arg(&ei).arg(&eps).launch(g1(256))? };
             }
         }
+        // `OCR_SKIP` bit 16 = the whole tail (final norm, logits, argmax, record), so the projection
+        // budget can be separated from the voc-w sized read.
+        if skip & 16 == 0 {
         if !fuse {
             let hrow = self.h.try_slice(0..e).ok_or_else(|| anyhow::anyhow!("hrow"))?;
             let trow = self.tmp.try_slice(0..e).ok_or_else(|| anyhow::anyhow!("trow"))?;
@@ -1765,6 +1768,7 @@ impl Engine {
         }
         unsafe { s.launch_builder(f_argmax).arg(&self.logits).arg(&self.argmax_out).arg(&vi).launch(g1(256))? };
         unsafe { s.launch_builder(f_record).arg(&self.argmax_out).arg(&self.tok_buf).arg(&self.out_tokens).arg(&self.pos_dev).arg(&base).launch(g1(1))? };
+        }
         Ok(())
     }
 
