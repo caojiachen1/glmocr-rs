@@ -840,6 +840,76 @@ __global__ void __launch_bounds__(256) NAME(const u16* __restrict__ X,          
 }
 Q8_GEMVP(k_q8p1, u16, 0)
 Q8_GEMVP(k_q8pf1, float, 1)
+// RMSNorm folded into the quantized GEMV: the block normalizes the residual into shared memory using
+// k_rmsnorm's exact reduction order (same stride, same warp tree, same f16 rounding), then each warp
+// streams its output row out of shared memory. Output is bit-identical to [k_rmsnorm, k_q8p1].
+#define Q8_GEMVPN(NAME, OUT_T, F32OUT)                                                     \
+__global__ void __launch_bounds__(256) NAME(const u16* __restrict__ H,                     \
+        const u16* __restrict__ NW, const signed char* __restrict__ V,                     \
+        const u16* __restrict__ S, OUT_T* __restrict__ C, int N, int K, float eps) {        \
+    extern __shared__ u16 xs[];                                                            \
+    const __half* hr = (const __half*)H;                                                   \
+    float ss = 0.f;                                                                        \
+    for (int i = threadIdx.x; i < K; i += blockDim.x) { float v = __half2float(hr[i]); ss += v*v; } \
+    __shared__ float sh[32];                                                               \
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;                                  \
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);           \
+    if (lane == 0) sh[warp] = ss;                                                          \
+    __syncthreads();                                                                       \
+    int nw = (blockDim.x + 31) >> 5;                                                       \
+    if (warp == 0) { ss = (lane < nw) ? sh[lane] : 0.f;                                    \
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);        \
+        if (lane == 0) sh[0] = ss; }                                                       \
+    __syncthreads();                                                                       \
+    float inv = rsqrtf(sh[0] / (float)K + eps);                                            \
+    for (int i = threadIdx.x; i < K; i += blockDim.x)                                      \
+        ((__half*)xs)[i] = __float2half(__half2float(hr[i]) * inv                          \
+            * __half2float(((const __half*)NW)[i]));                                       \
+    __syncthreads();                                                                       \
+    int n0 = blockIdx.x * (blockDim.x >> 5) + warp;                                        \
+    if (n0 >= N) return;                                                                   \
+    const signed char* vw = V + (size_t)n0 * K;                                            \
+    const __half* sw = (const __half*)S + (size_t)n0 * (K >> 5);                           \
+    const int nb = K >> 5;                                                                 \
+    const int nchunk = K >> 9;                                                             \
+    float acc = 0.f;                                                                       \
+    for (int c = 0; c < nchunk; c += 4) {                                                  \
+        int4 w[4];                                                                         \
+        float xv[4][16];                                                                   \
+        bool ok[4];                                                                        \
+        _Pragma("unroll") for (int p = 0; p < 4; ++p) {                                    \
+            int cc = c + p;                                                                \
+            ok[p] = cc < nchunk;                                                           \
+            int idx = ok[p] ? cc : (nchunk - 1);                                           \
+            const int e = (idx << 9) + (lane << 4);                                        \
+            w[p] = *reinterpret_cast<const int4*>(vw + e);                                 \
+            const __half2* xp = reinterpret_cast<const __half2*>(((const __half*)xs) + e);  \
+            _Pragma("unroll") for (int i = 0; i < 8; ++i) {                                \
+                float2 f2 = __half22float2(xp[i]);                                         \
+                xv[p][2 * i] = f2.x; xv[p][2 * i + 1] = f2.y;                              \
+            }                                                                              \
+        }                                                                                  \
+        _Pragma("unroll") for (int p = 0; p < 4; ++p) {                                    \
+            const signed char* wp = reinterpret_cast<const signed char*>(&w[p]);           \
+            const float sc = ok[p] ? __half2float(sw[((c + p) << 4) + (lane >> 1)]) : 0.f; \
+            _Pragma("unroll") for (int i = 0; i < 16; ++i)                                 \
+                acc = fmaf(((float)wp[i]) * sc, xv[p][i], acc);                            \
+        }                                                                                  \
+    }                                                                                      \
+    for (int bi = nchunk << 4; bi < nb; ++bi) {                                            \
+        const int e = (bi << 5) + lane;                                                    \
+        acc = fmaf(((float)vw[e]) * __half2float(sw[bi]),                                  \
+            __half2float(((const __half*)xs)[e]), acc);                                    \
+    }                                                                                      \
+    _Pragma("unroll") for (int o = 16; o > 0; o >>= 1)                                    \
+        acc += __shfl_down_sync(0xffffffffu, acc, o);                                      \
+    if (lane == 0) {                                                                       \
+        if (F32OUT) C[n0] = acc;                                                           \
+        else ((__half*)C)[n0] = __float2half_rn(acc);                                       \
+    }                                                                                      \
+}
+Q8_GEMVPN(k_q8pn1, u16, 0)
+Q8_GEMVPN(k_q8pnf1, float, 1)
 
 // Split-K variant for the short-and-fat projections: ffn_down is [1536, 4608], so one warp per row
 // gives 1536 warps for 170 SMs and the kernel runs at half the streaming rate the wide ones reach.
@@ -2412,6 +2482,6 @@ pub const KERNEL_NAMES: &[&str] = &[
     "k_gemv_batch",
     "k_attn_prefill_fa", "k_dec_pfa2",
     "k_rms_add_res",
-    "k_q8_act", "k_q8d1", "k_q8d2", "k_q8df1", "k_q8p1", "k_q8pf1", "k_q8sk1", "k_reduce_sk",
+    "k_q8_act", "k_q8d1", "k_q8d2", "k_q8df1", "k_q8p1", "k_q8pf1", "k_q8pn1", "k_q8pnf1", "k_q8sk1", "k_reduce_sk",
     "k_patch_embed", "k_vit_qknorm_rope", "k_vit_attn", "k_vit_attn_tiled", "k_softmax_rows", "k_layernorm", "k_addbias", "k_gelu_erf",
 ];

@@ -1600,6 +1600,16 @@ impl Engine {
         let sq = skip & 4 == 0;
         let sn = skip & 8 == 0;
         let fuse = std::env::var("FUSE").map(|v| v != "0").unwrap_or(false);
+        // Folds the qkv / ffn_up input norms into those GEMVs (bit-identical, see k_q8pn1): 0.75% of a
+        // decode step, measured on an idle GPU with <1 ms run-to-run spread. `Q8NF=0` restores the
+        // separate norm launches.
+        let nf = std::env::var("Q8NF").map(|v| v != "0").unwrap_or(true) && rq == 1 && !dp && !fuse;
+        let f_g1n = self.f("k_q8pn1");
+        let gemvn = move |n: usize, k: usize| LaunchConfig {
+            grid_dim: (((n + 7) / 8) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: (k * 2) as u32,
+        };
         let f_addrms = self.f("k_add_rms2");
         let f_downglu = self.f("k_q8_g1_silu");
         // Split-K depth for the narrow decode GEMVs (ffn_down N=1536, attn_output N=1536): one warp
@@ -1620,7 +1630,7 @@ impl Engine {
             let L = &self.layers[li];
             let kc = &self.kcache[li];
             let vc = &self.vcache[li];
-            if !fuse && sn {
+            if !fuse && sn && !nf {
                 unsafe { s.launch_builder(f_rms).arg(h).arg(&L.attn_norm).arg(x).arg(&ei).arg(&eps).launch(g1(256))? };
             }
             if dp {
@@ -1631,6 +1641,8 @@ impl Engine {
             if sq {
                 if dp {
                     unsafe { s.launch_builder(f_g1v).arg(&self.qx).arg(&self.qxs).arg(&L.q8_qkv.v).arg(&L.q8_qkv.s).arg(q).arg(&qkvd).arg(&ei).launch(gemv_r(qd + 2 * kd))? };
+                } else if nf {
+                    unsafe { s.launch_builder(f_g1n).arg(h).arg(&L.attn_norm).arg(&L.q8_qkv.v).arg(&L.q8_qkv.s).arg(q).arg(&qkvd).arg(&ei).arg(&eps).launch(gemvn(qd + 2 * kd, e))? };
                 } else {
                     unsafe { s.launch_builder(f_g1).arg(x).arg(&L.q8_qkv.v).arg(&L.q8_qkv.s).arg(q).arg(&qkvd).arg(&ei).arg(&one).launch(gemv_r(qd + 2 * kd))? };
                 }
@@ -1676,7 +1688,9 @@ impl Engine {
                     unsafe { s.launch_builder(f_addrms).arg(o).arg(&L.post_attn_norm).arg(h).arg(&L.ffn_norm).arg(x).arg(&ei).arg(&eps).launch(g1(256))? };
                 } else {
                     unsafe { s.launch_builder(f_rms_add).arg(o).arg(&L.post_attn_norm).arg(h).arg(&ei).arg(&eps).launch(g1(256))? };
-                    unsafe { s.launch_builder(f_rms).arg(h).arg(&L.ffn_norm).arg(x).arg(&ei).arg(&eps).launch(g1(256))? };
+                    if !nf {
+                        unsafe { s.launch_builder(f_rms).arg(h).arg(&L.ffn_norm).arg(x).arg(&ei).arg(&eps).launch(g1(256))? };
+                    }
                 }
             }
             if sf {
@@ -1685,6 +1699,8 @@ impl Engine {
                     // layer (attn-norm) is stale here; re-quantize the FFN input.
                     unsafe { s.launch_builder(f_q8a).arg(x).arg(&self.qx).arg(&self.qxs).arg(&ei).launch(qcfg(e))? };
                     unsafe { s.launch_builder(f_g1v).arg(&self.qx).arg(&self.qxs).arg(&L.q8_up.v).arg(&L.q8_up.s).arg(up).arg(&((2 * ff) as i32)).arg(&ei).launch(gemv_r(2 * ff))? };
+                } else if nf {
+                    unsafe { s.launch_builder(f_g1n).arg(h).arg(&L.ffn_norm).arg(&L.q8_up.v).arg(&L.q8_up.s).arg(up).arg(&((2 * ff) as i32)).arg(&ei).arg(&eps).launch(gemvn(2 * ff, e))? };
                 } else {
                     unsafe { s.launch_builder(f_g1).arg(x).arg(&L.q8_up.v).arg(&L.q8_up.s).arg(up).arg(&((2 * ff) as i32)).arg(&ei).arg(&one).launch(gemv_r(2 * ff))? };
                 }
