@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+﻿use std::path::PathBuf;
 use std::time::Instant;
 use std::{fs, io};
 
@@ -13,6 +13,8 @@ const DEFAULT_MAX_PIXELS: usize = 1_048_576;
 enum BackendChoice {
     #[cfg(feature = "gguf")]
     Gguf,
+    #[cfg(feature = "rust-cuda")]
+    RustCuda,
     #[cfg(feature = "aha")]
     Aha,
     Onnx,
@@ -24,6 +26,8 @@ impl BackendChoice {
         match self {
             #[cfg(feature = "gguf")]
             Self::Gguf => PathBuf::from("GLM-OCR-GGUF"),
+            #[cfg(feature = "rust-cuda")]
+            Self::RustCuda => PathBuf::from("GLM-OCR-GGUF"),
             #[cfg(feature = "aha")]
             Self::Aha => PathBuf::from("GLM-OCR"),
             Self::Onnx => PathBuf::from("GLM-OCR-ONNX"),
@@ -35,6 +39,8 @@ impl BackendChoice {
         match self {
             #[cfg(feature = "gguf")]
             Self::Gguf => "gguf",
+            #[cfg(feature = "rust-cuda")]
+            Self::RustCuda => "rust-cuda",
             #[cfg(feature = "aha")]
             Self::Aha => "aha",
             Self::Onnx => "onnx",
@@ -46,6 +52,8 @@ impl BackendChoice {
         match self {
             #[cfg(feature = "gguf")]
             Self::Gguf => BackendType::Gguf,
+            #[cfg(feature = "rust-cuda")]
+            Self::RustCuda => BackendType::RustCuda,
             #[cfg(feature = "aha")]
             Self::Aha => BackendType::Aha,
             Self::Onnx => BackendType::Onnx,
@@ -58,6 +66,8 @@ impl BackendChoice {
         match normalized.as_str() {
             #[cfg(feature = "gguf")]
             "gguf" | "llama" | "ggml" => Some(Self::Gguf),
+            #[cfg(feature = "rust-cuda")]
+            "rust-cuda" | "cuda-native" | "cudarc" => Some(Self::RustCuda),
             #[cfg(feature = "aha")]
             "aha" | "a" => Some(Self::Aha),
             "onnx" | "ort" => Some(Self::Onnx),
@@ -88,7 +98,7 @@ fn print_help(binary: &str) {
     #[cfg(any(feature = "gguf", feature = "aha"))]
     { println!("Usage:"); }
     #[cfg(feature = "gguf")]
-    println!("  {binary} [--backend <gguf|aha|onnx|native>] [--model <path>] [--image <path>] [--cpu] [--onnx-quantized] [--timing] [--gguf-llama-dll <path>] [--gguf-mtmd-dll <path>] [--verbose|--no-verbose]");
+    println!("  {binary} [--backend <gguf|rust-cuda|aha|onnx|native>] [--model <path>] [--image <path>] [--cpu] [--onnx-quantized] [--timing] [--gguf-llama-dll <path>] [--gguf-mtmd-dll <path>] [--verbose|--no-verbose]");
     #[cfg(all(not(feature = "gguf"), feature = "aha"))]
     println!("  {binary} [--backend <aha|onnx|native>] [--model <path>] [--image <path>] [--cpu] [--onnx-quantized] [--timing] [--verbose|--no-verbose]");
     #[cfg(not(any(feature = "gguf", feature = "aha")))]
@@ -99,7 +109,7 @@ fn print_help(binary: &str) {
     println!();
     println!("Arguments:");
     #[cfg(feature = "gguf")]
-    println!("  -b, --backend <name>   Select inference backend (gguf | aha | onnx | native)");
+    println!("  -b, --backend <name>   Select inference backend (gguf | rust-cuda | aha | onnx | native)");
     #[cfg(all(not(feature = "gguf"), feature = "aha"))]
     println!("  -b, --backend <name>   Select inference backend (aha | onnx | native)");
     #[cfg(not(any(feature = "gguf", feature = "aha")))]
@@ -108,7 +118,7 @@ fn print_help(binary: &str) {
     println!("  -i, --image <path>     Input image path");
     println!("      --cpu              Force CPU mode (all backends)");
     println!("      --onnx-quantized   Use quantized ONNX model files (*_quantized.onnx)");
-    println!("      --timing           Print structured timing data to stdout (ELAPSED=... TOKENS=...)");
+    println!("      --timing           Print structured timing data to stderr (ELAPSED=... TOKENS=...)");
     println!("      --gguf-llama-dll   Path to llama.dll for GGUF backend (env: GGUF_LLAMA_DLL)");
     println!("      --gguf-mtmd-dll    Path to mtmd.dll for GGUF backend (env: GGUF_MTMD_DLL)");
     println!("  -v, --verbose          Enable verbose logs (default)");
@@ -383,9 +393,7 @@ fn main() -> Result<()> {
     let verbose = if opts.timing { false } else { opts.verbose };
 
     std::env::set_var("OCR_VERBOSE", if verbose { "1" } else { "0" });
-    if opts.timing {
-        std::env::set_var("OCR_STREAM_DECODE", "0");
-    } else if !verbose {
+    if !verbose {
         std::env::set_var("OCR_STREAM_DECODE", "1");
     }
 
@@ -466,7 +474,7 @@ fn main() -> Result<()> {
 
     // --timing: print structured data to stdout and exit
     if opts.timing {
-        println!("BACKEND={} ELAPSED={:.3} TOKENS={}", opts.backend.as_str(), elapsed, result.token_count);
+        eprintln!("BACKEND={} ELAPSED={:.3} TOKENS={}", opts.backend.as_str(), elapsed, result.token_count);
         return Ok(());
     }
 

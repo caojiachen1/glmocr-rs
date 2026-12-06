@@ -1,4 +1,6 @@
 pub mod backend;
+#[cfg(feature = "rust-cuda")]
+pub mod engine;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -11,8 +13,11 @@ use backend::gguf_backend::GgufBackend;
 use backend::llama_cpp_loader::LlamaCppLib;
 #[cfg(feature = "aha")]
 use backend::aha_backend::AhaBackend;
+#[cfg(feature = "onnx")]
 use backend::ort_backend::OrtBackend;
 use backend::native_backend::NativeBackend;
+#[cfg(feature = "rust-cuda")]
+use backend::rust_cuda_backend::RustCudaBackend;
 
 // ── Public re-exports ─────────────────────────────────────────────────────────
 
@@ -32,9 +37,13 @@ pub use backend::llama_cpp_loader::GgufLibConfig;
 /// Supported OCR backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendType {
-    /// llama.cpp GGUF backend (GPU + CPU, fastest).
+    /// llama.cpp GGUF backend (GPU + CPU).
     #[cfg(feature = "gguf")]
     Gguf,
+    /// Rust-native CUDA backend: from-scratch CogViT + glm4 decoder, no llama.cpp at runtime.
+    /// Single-image speed is on par with `Gguf` and batched equal-length crops run ~10x faster.
+    #[cfg(feature = "rust-cuda")]
+    RustCuda,
     /// aha crate backend (GPU + CPU, streaming via HTTP-compatible API).
     #[cfg(feature = "aha")]
     Aha,
@@ -50,6 +59,8 @@ impl BackendType {
         match self {
             #[cfg(feature = "gguf")]
             Self::Gguf => "gguf",
+            #[cfg(feature = "rust-cuda")]
+            Self::RustCuda => "rust-cuda",
             #[cfg(feature = "aha")]
             Self::Aha => "aha",
             Self::Onnx => "onnx",
@@ -127,6 +138,8 @@ impl OcrConfig {
         let model_root = match backend {
             #[cfg(feature = "gguf")]
             BackendType::Gguf => PathBuf::from("GLM-OCR-GGUF"),
+            #[cfg(feature = "rust-cuda")]
+            BackendType::RustCuda => PathBuf::from("GLM-OCR-GGUF"),
             #[cfg(feature = "aha")]
             BackendType::Aha => PathBuf::from("GLM-OCR"),
             BackendType::Onnx => PathBuf::from("GLM-OCR-ONNX"),
@@ -173,7 +186,19 @@ pub fn create_backend(config: &OcrConfig) -> Result<Box<dyn OcrBackend>> {
         }
         #[cfg(feature = "aha")]
         BackendType::Aha => Ok(Box::new(AhaBackend::new(config.cpu))),
+        #[cfg(feature = "rust-cuda")]
+        BackendType::RustCuda => {
+            if config.cpu {
+                anyhow::bail!("the rust-cuda backend has no CPU path; drop --cpu or choose another backend");
+            }
+            Ok(Box::new(RustCudaBackend::new()))
+        }
+        #[cfg(feature = "onnx")]
         BackendType::Onnx => Ok(Box::new(OrtBackend::new(config.cpu, config.onnx_quantized))),
+        #[cfg(not(feature = "onnx"))]
+        BackendType::Onnx => anyhow::bail!(
+            "this build has no ONNX backend; rebuild with `--features onnx` (needs onnxruntime)"
+        ),
         BackendType::Native => Ok(Box::new(NativeBackend::new(config.cpu))),
     }
 }

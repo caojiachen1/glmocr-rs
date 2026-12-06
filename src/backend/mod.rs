@@ -1,10 +1,13 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Result;
 
+#[cfg(feature = "onnx")]
 pub mod ort_backend;
 pub mod native_backend;
+#[cfg(feature = "rust-cuda")]
+pub mod rust_cuda_backend;
 #[cfg(feature = "gguf")]
 pub mod gguf_backend;
 #[cfg(feature = "gguf")]
@@ -69,4 +72,19 @@ pub trait OcrBackend {
         min_pixels: usize,
         max_pixels: usize,
     ) -> Result<InferResult>;
+
+    /// Recognize several images in one call. Backends that can decode sequences concurrently should
+    /// override this; the default runs them one after another.
+    fn infer_batch(
+        &mut self,
+        model_root: &Path,
+        images: &[PathBuf],
+        min_pixels: usize,
+        max_pixels: usize,
+    ) -> Result<Vec<InferResult>> {
+        images
+            .iter()
+            .map(|img| self.infer(model_root, img, min_pixels, max_pixels))
+            .collect()
+    }
 }

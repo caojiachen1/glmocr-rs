@@ -16,12 +16,22 @@ path = "src/lib.rs"
 name = "glmocr_rs"
 path = "src/main.rs"
 
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "mmprobe"
+path = "src/bin/mmprobe.rs"
+required-features = ["rust-cuda"]
+
 [dependencies]
+memmap2 = "0.9"
 anyhow = "1"
 libloading = "0.8"
 image = { version = "0.25", default-features = true, features = ["jpeg", "png"] }
 ndarray = "0.17"
-ort = { version = "2.0.0-rc.12", features = ["ndarray", "download-binaries", "cuda"] }
+ort = { version = "2.0.0-rc.12", features = ["ndarray", "download-binaries", "cuda"], optional = true }
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 candle-core = { git = "https://github.com/huggingface/candle.git"}
 candle-nn = { git = "https://github.com/huggingface/candle.git"}
@@ -32,15 +42,29 @@ serde_json = "1"
 rayon = "1"
 futures = "0.3"
 aha = { git = "https://github.com/caojiachen1/aha", branch = "main", optional = true }
+half = { version = "2", features = ["num-traits"], optional = true }
+cudarc = { version = "=0.19.10", features = ["driver", "nvrtc", "cublas", "cublaslt", "cuda-13020"], optional = true }
 
 [features]
-default = ["cuda", "gguf", "aha"]
-cuda = ["candle-core/cuda", "candle-nn/cuda", "aha/cuda", "aha/flash-attn"]
+default = ["cuda", "gguf", "aha", "rust-cuda"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "aha/cuda"]
+# candle's flash-attention static library is built by nvcc for ~300 head/arch variants and links
+# against the static CRT, which trips LNK2038 next to the Rust runtime (/MD) on MSVC. Kept as a
+# separate switch so the default build links; `--features flash-attn` restores aha's fused kernels.
+flash-attn = ["aha/flash-attn"]
 gguf = []
+# ONNX Runtime reference backend. Off by default: building it downloads an onnxruntime package
+# into target/, which fails on machines where the DLL is held open, and it cannot be linked
+# together with candle's flash-attention objects (LNK2038).
+onnx = ["dep:ort"]
 aha = ["dep:aha"]
+# Rust-native CUDA engine (CogViT + glm4 decoder, no llama.cpp at runtime). Needs an NVIDIA GPU
+# with CUDA 13.x drivers; kernels are compiled at runtime by NVRTC.
+rust-cuda = ["dep:cudarc", "dep:half"]
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+

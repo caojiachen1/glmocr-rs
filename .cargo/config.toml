@@ -2,4 +2,7 @@
 rustflags = ["-C", "target-cpu=native"]
 
 [env]
-CL = "/Zc:preprocessor"
+# nvcc drives cl.exe for the host side of candle's statically compiled kernels; without /MD it
+# builds those objects against the static CRT and the link fails with LNK2038 against the Rust
+# runtime (/MD).
+CL = "/MD /Zc:preprocessor"

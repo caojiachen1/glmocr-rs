@@ -8,3 +8,16 @@ test*
 !.cargo
 !benchmark.bat
 !.git*
+
+# benchmark scratch and oracle artifacts
+/oracle_data/
+/valcmp/
+/bench_crops/
+/bench_strips/
+/bench_page.png
+/out/
+/o.txt
+/e.txt
+/s1.txt
+/s2.txt
+/output.md

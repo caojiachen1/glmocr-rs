@@ -231,7 +231,9 @@ impl Drop for GgufBackend {
 
 // ── Standalone helpers ─────────────────────────────────────────────────────────
 
-fn token_to_string(lib: &LlamaCppLib, vocab: *const LlamaVocab, token: LlamaToken) -> Result<String> {
+/// Raw bytes of a token's piece. Byte-level BPE splits a multi-byte character across several
+/// tokens, so pieces are only decodable once their sequence is complete.
+fn token_to_bytes(lib: &LlamaCppLib, vocab: *const LlamaVocab, token: LlamaToken) -> Result<Vec<u8>> {
     let mut buf = [0u8; 512];
     let n = unsafe {
         (lib.llama_token_to_piece)(vocab, token, buf.as_mut_ptr() as *mut c_char, buf.len() as c_int, 0, true)
@@ -240,16 +242,21 @@ fn token_to_string(lib: &LlamaCppLib, vocab: *const LlamaVocab, token: LlamaToke
         bail!("Failed to convert token {} to string (returned {})", token, n);
     }
     if n == 0 {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
     let n = n as usize;
     if n >= buf.len() {
         bail!("Token {} produced {} bytes, buffer is {}", token, n, buf.len());
     }
-    let s = std::str::from_utf8(&buf[..n])
-        .map_err(|_| anyhow!("Non-UTF-8 token output for token {}", token))?
-        .to_string();
-    Ok(s)
+    Ok(buf[..n].to_vec())
+}
+
+/// Length of the leading complete-UTF-8 portion of `bytes`.
+fn utf8_prefix_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(e) => e.valid_up_to(),
+    }
 }
 
 /// Manual argmax over logits - avoids sampler chain entirely
@@ -365,6 +372,7 @@ impl OcrBackend for GgufBackend {
         // ── Autoregressive decode loop ──
         let stage = "Autoregressive decode";
         let stage_t = Instant::now();
+        let pred_t = total_t.elapsed();
         log_stage_start(TAG, stage);
 
         let verbose = is_verbose();
@@ -379,13 +387,29 @@ impl OcrBackend for GgufBackend {
         let mut generated_tokens: Vec<LlamaToken> = vec![first_token];
         let mut n_past = new_n_past;
 
+        // Byte tokens can split a character across steps, so buffer pieces and emit only complete UTF-8.
+        let mut pending: Vec<u8> = Vec::new();
+        let emit = |step: usize, bytes: &[u8], pending: &mut Vec<u8>| -> Result<()> {
+            pending.extend_from_slice(bytes);
+            let cut = utf8_prefix_len(pending);
+            if cut == 0 {
+                return Ok(());
+            }
+            let text = String::from_utf8(pending[..cut].to_vec())?;
+            pending.drain(..cut);
+            if verbose {
+                log_stream(TAG, step, &text);
+            } else {
+                print!("{}", text);
+                let _ = std::io::stdout().flush();
+            }
+            Ok(())
+        };
+
         // Stream first token
         if stream_decode {
-            let piece = token_to_string(lib, vocab, first_token)?;
-            if !piece.is_empty() {
-                if verbose { log_stream(TAG, 0, &piece); }
-                else { print!("{}", piece); let _ = std::io::stdout().flush(); }
-            }
+            let piece = token_to_bytes(lib, vocab, first_token)?;
+            emit(0, &piece, &mut pending)?;
         }
 
         let mut step = 0usize;
@@ -430,11 +454,8 @@ impl OcrBackend for GgufBackend {
             n_past += 1;
 
             if stream_decode {
-                let piece = token_to_string(lib, vocab, next_token)?;
-                if !piece.is_empty() {
-                    if verbose { log_stream(TAG, step + 1, &piece); }
-                    else { print!("{}", piece); let _ = std::io::stdout().flush(); }
-                }
+                let piece = token_to_bytes(lib, vocab, next_token)?;
+                emit(step + 1, &piece, &mut pending)?;
             }
 
             if step < 5 || step % 16 == 0 {
@@ -449,14 +470,23 @@ impl OcrBackend for GgufBackend {
 
         log_stage_end(TAG, stage, stage_t);
         log_stage_end(TAG, "GGUF OCR inference", total_t);
+        if std::env::var("OCR_TIMING").map(|v| v != "0").unwrap_or(false) {
+            eprintln!(
+                "[TIMING] prefill {:.1}ms, decode {:.1}ms ({} tokens, {:.1} tok/s)",
+                pred_t.as_secs_f64() * 1e3,
+                stage_t.elapsed().as_secs_f64() * 1e3,
+                generated_tokens.len(),
+                generated_tokens.len() as f64 / stage_t.elapsed().as_secs_f64()
+            );
+        }
 
         // Decode all generated tokens to text
-        let mut output = String::new();
+        let mut raw: Vec<u8> = Vec::new();
         for &tok in &generated_tokens {
             if EOS_TOKEN_IDS.contains(&tok) { break; }
-            let piece = token_to_string(lib, vocab, tok)?;
-            output.push_str(&piece);
+            raw.extend_from_slice(&token_to_bytes(lib, vocab, tok)?);
         }
+        let output = String::from_utf8_lossy(&raw).into_owned();
 
         log_info(TAG, format!(
             "Inference finished, elapsed {:.3}s, {} tokens",

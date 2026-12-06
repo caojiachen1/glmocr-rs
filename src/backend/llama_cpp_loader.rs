@@ -91,7 +91,7 @@ pub struct LlamaCppLib {
     pub llama_free: unsafe extern "C" fn(*mut LlamaContext),
     pub llama_n_ctx: unsafe extern "C" fn(*const LlamaContext) -> c_uint,
     pub llama_get_model: unsafe extern "C" fn(*const LlamaContext) -> *const LlamaModel,
-    pub llama_get_memory: unsafe extern "C" fn(*const LlamaContext) -> LlamaMemoryT,
+    pub llama_get_memory: unsafe extern "C" fn(*const LlamaContext) -> *mut LlamaMemoryT,
     pub llama_model_get_vocab: unsafe extern "C" fn(*const LlamaModel) -> *const LlamaVocab,
 
     // ── Threading ──
@@ -118,9 +118,9 @@ pub struct LlamaCppLib {
     pub llama_vocab_n_tokens: unsafe extern "C" fn(*const LlamaVocab) -> c_int,
 
     // ── Memory ──
-    pub llama_memory_clear: unsafe extern "C" fn(LlamaMemoryT, bool),
+    pub llama_memory_clear: unsafe extern "C" fn(*mut LlamaMemoryT, bool),
     pub llama_memory_seq_rm:
-        unsafe extern "C" fn(LlamaMemoryT, LlamaSeqId, LlamaPos, LlamaPos) -> bool,
+        unsafe extern "C" fn(*mut LlamaMemoryT, LlamaSeqId, LlamaPos, LlamaPos) -> bool,
     pub llama_tokenize: unsafe extern "C" fn(
         *const LlamaVocab, *const c_char, c_int,
         *mut LlamaToken, c_int, bool, bool,
