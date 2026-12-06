@@ -1581,6 +1581,10 @@ impl Engine {
         // spread, at the cost of one extra weight-stream per block head (the activation re-read).
         let blk = std::env::var("Q8BLK").ok().and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(64).clamp(32, 256);
+        // `ATTBLK` is the thread count of the per-(head, KV chunk) attention warps. Pure launch-shape
+        // knob: each warp owns one (head, chunk) unit, so the arithmetic is untouched.
+        let ablk = std::env::var("ATTBLK").ok().and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(128).clamp(32, 256);
         let rpb = (blk / 32) as usize * rq;
         let qcfg = move |n: usize| LaunchConfig {
             grid_dim: ((((n / 32) + 7) / 8) as u32, 1, 1),
@@ -1666,9 +1670,10 @@ impl Engine {
                 if warp_att {
                     // one warp per (q head, KV chunk): 16 heads x nch warps, 8 warps per block
                     let units = (self.n_head as usize) * (nchmax.max(0) as usize);
+                    let wpb = (ablk / 32) as usize;
                     let wcfg = LaunchConfig {
-                        grid_dim: (((units + 7) / 8) as u32, 1, 1),
-                        block_dim: (256, 1, 1),
+                        grid_dim: (((units + wpb - 1) / wpb) as u32, 1, 1),
+                        block_dim: (ablk, 1, 1),
                         shared_mem_bytes: 0,
                     };
                     let sub = att_sub() as i32;
